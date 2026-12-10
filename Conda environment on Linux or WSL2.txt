@@ -1,0 +1,8 @@
+#Install required tools
+Create a Conda environment on Linux or WSL2.
+conda create -n wgs_somatic -c conda-forge -c bioconda \
+    python=3.11 fastqc multiqc bwa samtools \
+    gatk4 bcftools ensembl-vep pysam \
+    pandas matplotlib -y
+
+conda activate wgs_somatic
