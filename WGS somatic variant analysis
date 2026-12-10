@@ -1,0 +1,220 @@
+# **WGS Somatic Variant Analysis using Python**
+
+Whole Genome Sequencing (WGS) somatic variant analysis identifies acquired genetic mutations in tumor samples by comparing them with matched normal samples. This workflow is particularly useful for cancer genomics, biomarker discovery, precision oncology and identification of potential therapeutic targets.
+
+The following Python pipeline integrates **FastQC, BWA-MEM, SAMtools, GATK Mutect2, BCFtools and Ensembl VEP** for somatic SNV and small insertion/deletion detection.
+
+## **1. Bioinformatics workflow**
+
+## **2. Install required tools**
+
+Create a Conda environment on Linux or WSL2.
+
+```
+conda create -n wgs_somatic -c conda-forge -c bioconda \
+    python=3.11 fastqc multiqc bwa samtools \
+    gatk4 bcftools ensembl-vep pysam \
+    pandas matplotlib -y
+
+conda activate wgs_somatic
+```
+
+## **3. Input files and directory structure**
+
+```
+WGS_Somatic_Analysis/
+├── data/
+│   ├── tumor_R1.fastq.gz
+│   ├── tumor_R2.fastq.gz
+│   ├── normal_R1.fastq.gz
+│   └── normal_R2.fastq.gz
+├── reference/
+│   ├── GRCh38.fa
+│   ├── dbsnp.vcf.gz
+│   ├── known_indels.vcf.gz
+│   ├── germline_resource.vcf.gz
+│   └── panel_of_normals.vcf.gz
+├── results/
+└── wgs_somatic.py
+```
+
+All reference resources must use the same genome assembly and compatible chromosome naming conventions. Compressed resource VCF files must also be indexed.
+
+## **4. Python script for WGS somatic variant analysis**
+
+Save the following script as `wgs_somatic.py`.
+
+### **Import libraries and configure parameters**
+
+```
+import subprocessfrom pathlib import Pathimport pandas as pdimport matplotlib.pyplot as pltimport pysam# ConfigurationTHREADS = 16REFERENCE = "reference/GRCh38.fa"DBSNP = "reference/dbsnp.vcf.gz"KNOWN_INDELS = "reference/known_indels.vcf.gz"GERMLINE = "reference/germline_resource.vcf.gz"PON = "reference/panel_of_normals.vcf.gz"SAMPLES = {    "Tumor": (        "data/tumor_R1.fastq.gz",        "data/tumor_R2.fastq.gz"    ),    "Normal": (        "data/normal_R1.fastq.gz",        "data/normal_R2.fastq.gz"    )}OUT = Path("results")for folder in ["qc", "bam", "variants", "annotation", "plots"]:    (OUT / folder).mkdir(parents=True, exist_ok=True)def run(command, stdout=None):    """Execute bioinformatics commands."""    command = [str(x) for x in command]    print("\nRunning:", " ".join(command))    subprocess.run(command, check=True, stdout=stdout)
+```
+
+### **Step 1: Reference genome indexing**
+
+```
+def prepare_reference():    if not Path(REFERENCE + ".bwt").exists():        run(["bwa", "index", REFERENCE])    if not Path(REFERENCE + ".fai").exists():        run(["samtools", "faidx", REFERENCE])    dictionary = str(Path(REFERENCE).with_suffix(".dict"))    if not Path(dictionary).exists():        run([            "gatk", "CreateSequenceDictionary",            "-R", REFERENCE,            "-O", dictionary        ])
+```
+
+### **Step 2: Quality control using FastQC and MultiQC**
+
+```
+def quality_control():    fastq_files = [        fq for pair in SAMPLES.values() for fq in pair    ]    run([        "fastqc",        "-t", THREADS,        "-o", OUT / "qc",        *fastq_files    ])    run([        "multiqc",        OUT / "qc",        "-o", OUT / "qc",        "--force"    ])
+```
+
+### **Step 3: Genome alignment using BWA-MEM**
+
+Align tumor and normal paired-end sequencing reads against the GRCh38 human reference genome.
+
+```
+def align_reads(sample, read1, read2):    bam = OUT / "bam" / f"{sample}.sorted.bam"    read_group = (        f"@RG\\tID:{sample}\\tSM:{sample}"        f"\\tPL:ILLUMINA\\tLB:{sample}\\tPU:{sample}"    )    bwa_command = [        "bwa", "mem",        "-t", str(THREADS),        "-R", read_group,        REFERENCE, read1, read2    ]    sort_command = [        "samtools", "sort",        "-@", str(max(1, THREADS // 2)),        "-o", str(bam), "-"    ]    with subprocess.Popen(        bwa_command, stdout=subprocess.PIPE    ) as bwa:        result = subprocess.run(            sort_command, stdin=bwa.stdout        )        bwa.stdout.close()        bwa_status = bwa.wait()        if bwa_status != 0 or result.returncode != 0:            raise RuntimeError("Alignment or sorting failed")
+```
+
+### **Step 4: Mark PCR duplicates**
+
+```
+def mark_duplicates(sample, input_bam):    output_bam = OUT / "bam" / f"{sample}.dedup.bam"    metrics = OUT / "bam" / f"{sample}.metrics.txt"    run([        "gatk", "MarkDuplicates",        "-I", input_bam,        "-O", output_bam,        "-M", metrics,        "--CREATE_INDEX", "true"    ])    return output_bam
+```
+
+### **Step 5: Base Quality Score Recalibration (BQSR)**
+
+```
+def recalibrate_bam(sample, input_bam):    table = OUT / "bam" / f"{sample}.recal.table"    output_bam = OUT / "bam" / f"{sample}.recal.bam"    run([        "gatk", "BaseRecalibrator",        "-R", REFERENCE,        "-I", input_bam,        "--known-sites", DBSNP,        "--known-sites", KNOWN_INDELS,        "-O", table    ])    run([        "gatk", "ApplyBQSR",        "-R", REFERENCE,        "-I", input_bam,        "--bqsr-recal-file", table,        "-O", output_bam    ])    run(["samtools", "index", output_bam])    return output_bam
+```
+
+### **Step 6: Somatic variant calling using GATK Mutect2**
+
+Mutect2 identifies candidate somatic mutations by comparing tumor and matched normal sequencing data.
+
+```
+def somatic_variant_calling(tumor_bam, normal_bam):    raw_vcf = OUT / "variants" / "somatic.raw.vcf.gz"    f1r2 = OUT / "variants" / "f1r2.tar.gz"    run([        "gatk", "Mutect2",        "-R", REFERENCE,        "-I", tumor_bam,        "-I", normal_bam,        "-normal", "Normal",        "--germline-resource", GERMLINE,        "--panel-of-normals", PON,        "--native-pair-hmm-threads", THREADS,        "--f1r2-tar-gz", f1r2,        "-O", raw_vcf    ])    return raw_vcf, f1r2
+```
+
+### **Step 7: Estimate cross-sample contamination**
+
+```
+def estimate_contamination(tumor_bam, normal_bam):    tumor_table = OUT / "variants" / "tumor.pileups.table"    normal_table = OUT / "variants" / "normal.pileups.table"    contamination = OUT / "variants" / "contamination.table"    segments = OUT / "variants" / "segments.table"    for bam, table in [        (tumor_bam, tumor_table),        (normal_bam, normal_table)    ]:        run([            "gatk", "GetPileupSummaries",            "-I", bam,            "-V", GERMLINE,            "-L", GERMLINE,            "-O", table        ])    run([        "gatk", "CalculateContamination",        "-I", tumor_table,        "-matched", normal_table,        "-O", contamination,        "--tumor-segmentation", segments    ])    return contamination, segments
+```
+
+### **Step 8: Learn read orientation artifacts and filter variants**
+
+```
+def filter_variants(raw_vcf, f1r2, contamination, segments):    orientation = OUT / "variants" / "orientation.tar.gz"    filtered_vcf = OUT / "variants" / "somatic.filtered.vcf.gz"    pass_vcf = OUT / "variants" / "somatic.pass.vcf.gz"    run([        "gatk", "LearnReadOrientationModel",        "-I", f1r2,        "-O", orientation    ])    run([        "gatk", "FilterMutectCalls",        "-R", REFERENCE,        "-V", raw_vcf,        "--contamination-table", contamination,        "--tumor-segmentation", segments,        "--ob-priors", orientation,        "-O", filtered_vcf    ])    run([        "bcftools", "view",        "-f", "PASS",        "-Oz",        "-o", pass_vcf,        filtered_vcf    ])    run(["bcftools", "index", "-t", pass_vcf])    return pass_vcf
+```
+
+### **Step 9: Functional annotation using Ensembl VEP**
+
+Functional annotation provides gene names, transcript information, protein consequences and predicted functional effects.
+
+Install the compatible GRCh38 VEP cache before executing this step.
+
+```
+vep_install -a c -s homo_sapiens -y GRCh38
+```
+
+```
+def annotate_variants(input_vcf):    output = OUT / "annotation" / "somatic_annotated.tsv"    run([        "vep",        "--input_file", input_vcf,        "--output_file", output,        "--species", "homo_sapiens",        "--assembly", "GRCh38",        "--cache",        "--offline",        "--fasta", REFERENCE,        "--symbol",        "--canonical",        "--biotype",        "--hgvs",        "--sift", "b",        "--polyphen", "b",        "--af",        "--tab",        "--fork", "8",        "--force_overwrite"    ])    return output
+```
+
+## **5. Downstream somatic variant analysis using Python**
+
+### **Step 10: Extract somatic variants from VCF**
+
+Extract chromosome position, reference allele, alternative allele, variant type, sequencing depth and variant allele frequency (VAF).
+
+```
+def extract_variants(vcf_file):    records = []    with pysam.VariantFile(str(vcf_file)) as vcf:        for record in vcf:            tumor = record.samples["Tumor"]            normal = record.samples["Normal"]            af = tumor.get("AF")            ad = tumor.get("AD")            normal_ad = normal.get("AD")            for i, alt in enumerate(record.alts or []):                ref = record.ref                if alt.startswith("<") or alt == "*":                    variant_type = "Other"                elif len(ref) == len(alt) == 1:                    variant_type = "SNV"                elif len(ref) < len(alt):                    variant_type = "Insertion"                elif len(ref) > len(alt):                    variant_type = "Deletion"                else:                    variant_type = "Complex"                records.append({                    "Chromosome": record.chrom,                    "Position": record.pos,                    "Reference": ref,                    "Alternative": alt,
+```
+
+### **Step 11: Somatic mutation distribution**
+
+```
+def plot_variant_types(df):    if df.empty:        return    counts = df["Variant_Type"].value_counts()    plt.figure(figsize=(8, 5))    counts.plot(        kind="bar",        color=["#2878B5", "#E07A5F", "#59A14F", "#9467BD"]    )    plt.title("Somatic Variant Distribution")    plt.xlabel("Variant Type")    plt.ylabel("Number of Variants")    plt.xticks(rotation=0)    plt.tight_layout()    plt.savefig(        OUT / "plots" / "variant_distribution.png",        dpi=300    )    plt.show()    plt.close()
+```
+
+**Example visualization — simulated data**
+
+06.5K13K19.5K26KSNVInsertionDeletionComplex
+
+### **Step 12: Variant allele frequency distribution**
+
+```
+def plot_vaf(df):    plt.figure(figsize=(9, 5))    plt.hist(        df["VAF"].dropna(),        bins=50,        range=(0, 1),        color="teal",        edgecolor="white"    )    plt.title("Somatic Variant Allele Frequency")    plt.xlabel("Variant Allele Frequency")    plt.ylabel("Number of Variants")    plt.tight_layout()    plt.savefig(        OUT / "plots" / "vaf_distribution.png",        dpi=300    )    plt.show()    plt.close()
+```
+
+01.5K3K4.5K6K0–0.10.1–0.20.2–0.30.3–0.40.4–0.50.5–0.60.6–0.70.7–0.80.8–0.90.9–1
+
+Illustrative VAF distribution using simulated data. Actual distributions depend on tumor purity, clonality, copy number and sequencing coverage.
+
+### **Step 13: Single-base substitution mutation spectrum**
+
+Classify SNVs into six standard pyrimidine-oriented substitution categories.
+
+```
+def mutation_spectrum(df):    snvs = df[df["Variant_Type"] == "SNV"].copy()    complement = str.maketrans("ACGT", "TGCA")    categories = [        "C>A", "C>G", "C>T",        "T>A", "T>C", "T>G"    ]    def classify(row):        ref = row["Reference"]        alt = row["Alternative"]        if ref in ["A", "G"]:            ref = ref.translate(complement)            alt = alt.translate(complement)        return f"{ref}>{alt}"    snvs["Substitution"] = snvs.apply(classify, axis=1)    counts = (        snvs["Substitution"]        .value_counts()        .reindex(categories, fill_value=0)    )    counts.to_csv(        OUT / "variants" / "mutation_spectrum.csv"    )    plt.figure(figsize=(9, 5))
+```
+
+Six-class somatic mutation spectrum
+
+Simulated mutation counts
+
+### **Step 14: Calculate mutation burden**
+
+Mutation burden is expressed as the number of qualifying somatic mutations per megabase of callable genomic territory.
+
+```
+def calculate_mutation_burden(df, callable_bases):    if callable_bases <= 0:        raise ValueError("Callable bases must be positive")    mutations = df[        df["Variant_Type"].isin(            ["SNV", "Insertion", "Deletion"]        )    ].drop_duplicates(        subset=[            "Chromosome", "Position",            "Reference", "Alternative"        ]    )    callable_mb = callable_bases / 1_000_000    burden = len(mutations) / callable_mb    print(f"Somatic mutations: {len(mutations)}")    print(f"Callable territory: {callable_mb:.2f} Mb")    print(f"Mutation burden: {burden:.2f} mutations/Mb")    return burden
+```
+
+The callable territory must be calculated from actual sequencing coverage and quality thresholds, and the numerator must be restricted to that territory. Whole-genome mutation burden is not directly equivalent to clinically validated coding-region TMB.
+
+## **6. Execute the complete pipeline**
+
+Add the following main function at the end of the Python script.
+
+```
+def main():    print("Starting WGS Somatic Variant Analysis")    prepare_reference()    quality_control()    processed_bams = {}    for sample, (read1, read2) in SAMPLES.items():        sorted_bam = align_reads(sample, read1, read2)        dedup_bam = mark_duplicates(            sample, sorted_bam        )        recal_bam = recalibrate_bam(            sample, dedup_bam        )        processed_bams[sample] = recal_bam    tumor_bam = processed_bams["Tumor"]    normal_bam = processed_bams["Normal"]    raw_vcf, f1r2 = somatic_variant_calling(        tumor_bam, normal_bam    )    contamination, segments = estimate_contamination(        tumor_bam, normal_bam    )    pass_vcf = filter_variants(
+```
+
+Run the pipeline:
+
+```
+python wgs_somatic.py
+```
+
+## **7. Expected output files**
+
+| Output file                | Description                        |
+| -------------------------- | ---------------------------------- |
+| `multiqc_report.html`      | Sequencing quality report          |
+| `Tumor.recal.bam`          | Processed tumor alignment          |
+| `Normal.recal.bam`         | Processed normal alignment         |
+| `somatic.raw.vcf.gz`       | Unfiltered somatic variants        |
+| `somatic.filtered.vcf.gz`  | Variants with filter status        |
+| `somatic.pass.vcf.gz`      | High-confidence candidate variants |
+| `somatic_annotated.tsv`    | Functional variant annotation      |
+| `somatic_variants.csv`     | Somatic mutation dataset           |
+| `mutation_spectrum.csv`    | Substitution frequency             |
+| `variant_distribution.png` | Variant classification plot        |
+| `vaf_distribution.png`     | VAF histogram                      |
+| `mutation_spectrum.png`    | Mutation spectrum plot             |
+
+## **8. Advanced cancer genomics analysis**
+
+The pipeline can be extended with the following tools for comprehensive WGS analysis.
+
+| Analysis                            | Recommended tools            |
+| ----------------------------------- | ---------------------------- |
+| Somatic SNV and Indel detection     | GATK Mutect2, Strelka2       |
+| Copy number variation (CNV)         | FACETS, ASCAT, Control-FREEC |
+| Structural variation (SV)           | Manta, GRIDSS                |
+| Mutational signature analysis       | SigProfilerExtractor         |
+| Microsatellite instability          | MSIsensor                    |
+| Cancer driver gene identification   | IntOGen, dNdScv              |
+| Cancer mutation annotation          | COSMIC, OncoKB               |
+| Tumor heterogeneity                 | PyClone-VI                   |
+| Homologous recombination deficiency | HRDetect, CHORD              |
+| Oncoplot visualization              | Maftools                     |
+| Clinical variant interpretation     | Cancer Genome Interpreter    |
+
+**Important implementation notes:** This script assumes paired-end Illumina sequencing, matched tumor-normal samples, GRCh38 and a Linux environment. It is a research-oriented pipeline template and has not been executed against actual sequencing data. For large WGS datasets, interval-based parallelization, appropriate memory allocation, alignment quality assessment and coverage analysis are recommended. CNV, structural variant and mutational signature analysis require additional workflows beyond the implemented SNV/Indel pipeline.
